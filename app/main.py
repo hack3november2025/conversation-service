@@ -1,10 +1,10 @@
 from fastapi import FastAPI
-from app.api import routes_cv
+from app.api import routes_offer_match
 
-app = FastAPI(title="KLX CV Ingestion Microservice")
+app = FastAPI(title="KLX Job‑Offer Matcher Service")
 
-app.include_router(routes_cv.router, prefix="/cv", tags=["CV Upload"])
+app.include_router(routes_offer_match.router, tags=["Job‑Offer Matching"])
 
 @app.get("/")
 def root():
-    return {"message": "KLX CV microservice running ✅"}
+    return {"message": "Job‑Offer Matcher running ✅"}
