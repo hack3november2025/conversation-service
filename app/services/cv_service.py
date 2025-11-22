@@ -1,107 +1,118 @@
+import json
+from fastapi import HTTPException
 from pdfminer.high_level import extract_text
 import docx2txt
-from fastapi import HTTPException
-from app.core.db import cv_collection
-from app.models.candidate_model import Candidate
 from openai import AsyncOpenAI
 from dotenv import load_dotenv
 import os
-import json
 from datetime import datetime
+from app.models.candidate_model import Candidate
+from app.core.db import get_collection
 
 load_dotenv()
 client = AsyncOpenAI(api_key=os.getenv("OPENAI_API_KEY"))
 
 
-# ---------- Helper Functions ----------
-
+# ---------- FILE EXTRACTION ----------
 async def extract_text_from_file(file_bytes: bytes, filename: str, content_type: str) -> str:
-    """Extract plain text from CV file."""
+    """Extract text from uploaded PDF or DOCX file."""
     if content_type == "application/pdf":
-        tmp_path = f"temp_{filename}"
-        with open(tmp_path, "wb") as f:
+        temp_path = f"temp_{filename}"
+        with open(temp_path, "wb") as f:
             f.write(file_bytes)
-        return extract_text(tmp_path)
+        return extract_text(temp_path)
 
     elif content_type in [
         "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
         "application/msword",
     ]:
-        tmp_path = f"temp_{filename}"
-        with open(tmp_path, "wb") as f:
+        temp_path = f"temp_{filename}"
+        with open(temp_path, "wb") as f:
             f.write(file_bytes)
-        return docx2txt.process(tmp_path)
+        return docx2txt.process(temp_path)
 
     else:
         raise HTTPException(status_code=400, detail="Only PDF or DOCX files are supported.")
 
 
+# ---------- AI PARSING ----------
 async def analyze_cv_with_ai(cv_text: str) -> dict:
-    """Use GPT‑5.1 to parse a CV into structured JSON fields."""
-    prompt = f"""
-    You are an HR assistant AI that extracts structured data from candidate CVs.
+    """Use GPT‑5.1 to extract structured candidate info into standard JSON."""
+    system_prompt = """
+    You are an AI CV parser.
+    Always return STRICT JSON following this structure:
 
-    Extract and return a valid JSON object with these fields:
-    - full_name (string)
-    - email (string or null)
-    - phone (string or null)
-    - location (string or null)
-    - current_role (string or null)
-    - education (list of degrees/institutions)
-    - skills (list of distinct technologies or competencies)
-    - total_experience_years (float, approximate total professional years)
-    - summary (short text summary, 2–3 sentences)
+    {
+      "full_name": "",
+      "email": "",
+      "phone": "",
+      "location": "",
+      "current_role": "",
+      "summary": "",
+      "skills": [""],
+      "education": [
+        {"degree": "", "institution": "", "start_date": "", "end_date": "", "grade": ""}
+      ],
+      "experience": [
+        {"title": "", "organization": "", "period": "", "responsibilities": [""]}
+      ],
+      "internships": [],
+      "publications": [],
+      "achievements": [],
+      "fit_metrics": {"total_experience_years": 0}
+    }
 
-    CV CONTENT:
-    {cv_text[:6000]}
+    Return ONLY valid JSON — no commentary, no explanations.
+    If a field is unknown, use empty string or empty list.
     """
+
+    user_prompt = f"Extract structured data from the following CV text:\n\n{cv_text[:6000]}"
 
     response = await client.chat.completions.create(
         model="gpt-5.1",
+        temperature=0.2,
         messages=[
-            {"role": "system", "content": "You are an intelligent CV parser that returns JSON only."},
-            {"role": "user", "content": prompt},
+            {"role": "system", "content": system_prompt},
+            {"role": "user", "content": user_prompt},
         ],
-        temperature=0.3,
     )
 
-    # Try parsing the output
-    raw = response.choices[0].message.content
+    raw = response.choices[0].message.content.strip()
     try:
-        data = json.loads(raw)
-    except json.JSONDecodeError:
-        data = {"summary": raw}
+        return json.loads(raw)
+    except Exception:
+        try:
+            cleaned = raw[raw.find("{") : raw.rfind("}") + 1]
+            return json.loads(cleaned)
+        except Exception as e:
+            print("❌ Could not parse AI output:", e)
+            return {}
 
-    return data
 
-
-# ---------- Main processing flow ----------
-
+# ---------- MAIN PIPELINE ----------
 async def process_and_save_cv(file):
-    """Extract CV text, analyze with AI, and save to MongoDB."""
+    """Pipeline: extract → analyze (AI) → insert in Mongo."""
+    # 1. Extract
     file_bytes = await file.read()
     text = await extract_text_from_file(file_bytes, file.filename, file.content_type)
 
-    # Get AI‑structured data
+    # 2. Analyze with AI
     ai_data = await analyze_cv_with_ai(text)
 
-    # Merge into our model structure
-    candidate = Candidate(
-        full_name=ai_data.get("full_name", "Unknown"),
-        summary=ai_data.get("summary", text[:400]),
-        skills=ai_data.get("skills", []),
-        source_filename=file.filename,
-    ).dict()
+    # 3. Build candidate structure
+    candidate = Candidate(**ai_data, source_filename=file.filename).dict(by_alias=True)
 
-    candidate["email"] = ai_data.get("email")
-    candidate["phone"] = ai_data.get("phone")
-    candidate["location"] = ai_data.get("location")
-    candidate["current_role"] = ai_data.get("current_role")
-    candidate["fit_metrics"] = {"total_experience_years": ai_data.get("total_experience_years", 0)}
-    candidate["education"] = ai_data.get("education", [])
+    # 4. Save to Mongo
+    cv_collection = await get_collection("cvs")
+    if cv_collection:
+        try:
+            result = await cv_collection.insert_one(candidate)
+            print("✅ Stored CV with _id:", result.inserted_id)
+            candidate["_id"] = str(result.inserted_id)
+            candidate["analyzed_at"] = datetime.utcnow().isoformat()
+        except Exception as e:
+            print("❌ Insert error:", e)
+    else:
+        print("⚠️ Skipping insert: no collection available")
 
-    # Save to DB
-    result = await cv_collection.insert_one(candidate)
-    candidate["_id"] = str(result.inserted_id)
-    candidate["analyzed_at"] = datetime.utcnow().isoformat()
     return candidate
