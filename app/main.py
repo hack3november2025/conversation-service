@@ -1,10 +1,10 @@
 from fastapi import FastAPI
-from app.api import routes_offer_match
+from app.api import routes_chat
 
-app = FastAPI(title="KLX Job‑Offer Matcher Service")
+app = FastAPI(title="KLX Conversational CV Search Service")
 
-app.include_router(routes_offer_match.router, tags=["Job‑Offer Matching"])
+app.include_router(routes_chat.router, tags=["Conversational Search"])
 
 @app.get("/")
 def root():
-    return {"message": "Job‑Offer Matcher running ✅"}
+    return {"message": "Conversational CV Search running ✅"}
